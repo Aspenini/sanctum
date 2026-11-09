@@ -8,19 +8,22 @@ edition = "2024"
 license = "MIT"
 description = "HolyC compiler, TempleOS compatibility layer, and Sanctum graphical host"
 
+# Dependencies (Cranelift, Slint, image decoding) are much slower unoptimized,
+# which makes debug builds of the compiler and GUI sluggish at runtime. They
+# rarely change, so optimizing them costs little rebuild time.
+[profile.dev.package."*"]
+opt-level = 2
+
 [workspace.dependencies]
 cranelift-codegen = "0.134"
 cranelift-frontend = "0.134"
 cranelift-module = "0.134"
 cranelift-jit = "0.134"
 cranelift-native = "0.134"
-cranelift-object = "0.134"
-target-lexicon = "0.13"
 thiserror = "2"
 minifb = "0.28"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
 uuid = { version = "1", features = ["v4", "serde"] }
 directories = "6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

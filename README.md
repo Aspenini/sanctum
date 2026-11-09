@@ -10,12 +10,28 @@ Windows, Linux, macOS, and Android. It has three related layers:
 - **`templeos-compat`** is the reusable TempleOS compatibility layer. It
   provides host implementations of the TempleOS ABI, graphics, audio, input,
   tasks, registry calls, DolDoc resources, and other APIs used by compiled
-  programs. It is not a hardware emulator and does not boot TempleOS.
-- **`sanctum`** is the graphical library and runner. Point it at a containing
+  programs. It is not a hardware emulator and does not boot TempleOS. Its
+  HolyC header `crates/templeos-compat/src/Compat.HH` is the single
+  description of that API (constants, class layouts, globals and `_extern`
+  prototypes with default arguments); the compiler reads it before every
+  program, and tests check it against the native symbols and `#[repr(C)]`
+  layouts.
+- **Sanctum** is the graphical library and runner. Point it at a containing
   folder and it imports top-level HolyC files as standalone programs plus each
-  child folder as a multi-file project. It compiles with the `holyc` compiler
-  library and runs each program in an isolated child process through
-  `templeos-compat`.
+  child folder as a multi-file project. Each program runs in its own process.
+
+Sanctum itself is split by responsibility:
+
+| Crate | Contents | Depends on the compiler? |
+|---|---|---|
+| `sanctum-core` | library model, settings, input mapping, runner protocol and client | no |
+| `sanctum-runner` | compiles and runs one program, streams frames, takes input | yes |
+| `sanctum` | Slint UI plus the desktop executable (`sanctum --runner` is the runner) | only for `--runner` |
+| `sanctum-android` | the APK's native library: UI entry point, file picker, runner service bridge | via the runner |
+
+Platform differences (file pickers, how a runner process is started) reach the
+UI through `sanctum::platform::Platform`, not `#[cfg]` branches. Each run's
+input, frames and pacing live in a `HostSession` object created for that run.
 
 The project does not contain, download, or redistribute TempleOS. Self-contained
 HolyC programs run without an ISO. Programs that use `::/` includes or other OS
@@ -69,8 +85,18 @@ Set `ANDROID_HOME` to the installed Android SDK before invoking Gradle.
 `ANDROID_NDK_ROOT`/`ANDROID_NDK_HOME` may override the NDK selected from that
 SDK; otherwise the build uses the pinned NDK version above. The APK is written
 under `android-project/app/build/outputs/apk/debug`. Android cannot spawn a child
-executable, so its runner uses the same authenticated IPC protocol over an
-in-process worker thread; desktop runners remain isolated child processes.
+executable, so each program runs in `RunnerService`, declared with
+`android:process=":runner"`: a separate process that speaks the same
+authenticated localhost protocol as the desktop child. Stopping a program kills
+that process, so a crash or a program that ignores Stop cannot affect the app or
+the next program.
+
+Release builds are signed with a key supplied outside the repository, through
+Gradle properties (`-Psanctum.keystore=...`, `-Psanctum.keystore.password=...`,
+`-Psanctum.key.alias=...`, `-Psanctum.key.password=...`) or the matching
+`SANCTUM_KEYSTORE`, `SANCTUM_KEYSTORE_PASSWORD`, `SANCTUM_KEY_ALIAS` and
+`SANCTUM_KEY_PASSWORD` environment variables. Without them, release builds fall
+back to the standard debug key with a warning.
 
 The implemented language/runtime subset includes preprocessing, TempleOS
 operator precedence, packed classes and unions, globals, pointers, callbacks,
@@ -92,6 +118,14 @@ Local statics initialize once before module-level code runs and retain their
 storage across function calls; initializers do not execute during compile-only
 validation. Compile-time `#exe` execution and inline assembly remain unsupported.
 
+The preprocessor handles `#include`, object-like `#define` (expanded
+recursively) and `#undef`, and `#ifdef`/`#ifndef`/`#if`/`#else`/`#endif`; `#if`
+evaluates integer constant expressions including `defined(NAME)`. Directives
+end at the line break. Integer division or remainder by zero throws the HolyC
+exception `'DivZero'` instead of terminating the program, and `Refresh` waits
+for the next window-manager update (30000/1001 Hz, as on TempleOS) in
+interactive runs.
+
 Read-only TempleOS file calls (`FileRead`, `FileFind`, `FilesFind`, `Cd`,
 `IsDir`, `DirCur`) resolve inside the program directory and the selected
 TempleOS tree (`::/`). Writes are not implemented; paths cannot climb out of
@@ -107,7 +141,10 @@ cargo test --workspace --locked
 ```
 
 The reference-game tests require the local `TempleOS/` tree; they skip when it
-is absent. Self-contained language and runner tests do not require that tree.
+is absent. Set `SANCTUM_REQUIRE_TEMPLEOS=1` to make a missing tree a test
+failure instead. Self-contained language and runner tests do not require that
+tree. CI also runs `cargo fmt --all -- --check` and
+`cargo clippy --workspace --all-targets --locked -- -D warnings`.
 
 `TempleOS/Demo/Games/Talons.HC` compiles end-to-end and has JIT acceptance tests
 covering terrain initialization, its real draw callback, a non-empty 640x480

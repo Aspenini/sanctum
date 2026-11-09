@@ -49,24 +49,19 @@ fn read_source(path: &Path) -> Result<(String, Vec<u8>), SyntaxError> {
     Ok((decode_cp437(&bytes), binary_tail))
 }
 
+#[derive(Default)]
 pub struct PreprocessOpts {
     pub include_dirs: Vec<PathBuf>,
     /// `::/` → this directory (vendored TempleOS root).
     pub system_root: Option<PathBuf>,
 }
 
-impl Default for PreprocessOpts {
-    fn default() -> Self {
-        Self {
-            include_dirs: Vec::new(),
-            system_root: None,
-        }
-    }
-}
-
 pub struct Session {
     pub files: Vec<SourceFile>,
     next_id: u32,
+    /// Source preprocessed before every program in the same macro context,
+    /// so its declarations and `#define`s are visible to the program.
+    prelude: Option<(PathBuf, String)>,
 }
 
 impl Session {
@@ -74,7 +69,22 @@ impl Session {
         Self {
             files: Vec::new(),
             next_id: 0,
+            prelude: None,
         }
+    }
+
+    /// A session whose programs are preceded by `src` (reported as `path`).
+    pub fn with_prelude(path: impl Into<PathBuf>, src: impl Into<String>) -> Self {
+        Self {
+            prelude: Some((path.into(), src.into())),
+            ..Self::new()
+        }
+    }
+
+    /// The program's own source file (the first file that is not the prelude).
+    pub fn root_file(&self) -> Option<&SourceFile> {
+        let skip = usize::from(self.prelude.is_some());
+        self.files.get(skip)
     }
 
     pub fn add_file(&mut self, path: PathBuf, src: String) -> FileId {
@@ -96,6 +106,29 @@ impl Session {
     pub fn file(&self, id: u32) -> Option<&SourceFile> {
         self.files.iter().find(|f| f.id.0 == id)
     }
+
+    /// Re-anchor a located error to the file its span belongs to.
+    ///
+    /// Later compiler stages only see the root file's text, so an error in an
+    /// included file would otherwise report the root path with a line and
+    /// column computed against the wrong source.
+    pub fn locate(&self, error: SyntaxError) -> SyntaxError {
+        let Some(file) = error.span().and_then(|span| self.file(span.file)) else {
+            return error;
+        };
+        match error {
+            SyntaxError::Message { message, span, .. } => {
+                SyntaxError::at(&file.path.display().to_string(), &file.src, span, message)
+            }
+            other => other,
+        }
+    }
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Expand `#include` / `#define` / `#ifdef` and drop other `#` directives
@@ -105,19 +138,45 @@ pub fn preprocess(
     path: &Path,
     opts: &PreprocessOpts,
 ) -> Result<Vec<Token>, SyntaxError> {
+    let mut out = expand_prelude(session, opts)?;
     let (src, binary_tail) = read_source(path)?;
     let id = session.add_file_with_binary(path.to_path_buf(), src, binary_tail);
     let file = session.file(id.0).unwrap();
     let src = file.src.clone();
     let path_str = path.display().to_string();
     let tokens = Lexer::new(&src, &path_str, id.0).tokenize()?;
+    let (defines, mut prelude) = out.take().unwrap_or_default();
+    let mut ctx = PpCtx {
+        session,
+        opts,
+        defines,
+        include_stack: vec![path.to_path_buf()],
+    };
+    prelude.extend(ctx.expand(&tokens, path)?);
+    Ok(prelude)
+}
+
+type Expanded = (HashMap<String, Vec<Token>>, Vec<Token>);
+
+/// Preprocess the session's prelude, if any, returning its macros and tokens.
+fn expand_prelude(
+    session: &mut Session,
+    opts: &PreprocessOpts,
+) -> Result<Option<Expanded>, SyntaxError> {
+    let Some((path, src)) = session.prelude.clone() else {
+        return Ok(None);
+    };
+    let id = session.add_file(path.clone(), src.clone());
+    let path_str = path.display().to_string();
+    let tokens = Lexer::new(&src, &path_str, id.0).tokenize()?;
     let mut ctx = PpCtx {
         session,
         opts,
         defines: HashMap::new(),
-        include_stack: vec![path.to_path_buf()],
+        include_stack: vec![path.clone()],
     };
-    ctx.expand(&tokens, path)
+    let out = ctx.expand(&tokens, &path)?;
+    Ok(Some((ctx.defines, out)))
 }
 
 struct PpCtx<'a> {
@@ -127,264 +186,222 @@ struct PpCtx<'a> {
     include_stack: Vec<PathBuf>,
 }
 
-impl<'a> PpCtx<'a> {
+/// One `#if`/`#ifdef`/`#ifndef` frame.
+struct Cond {
+    /// Whether the enclosing region emits tokens.
+    parent: bool,
+    /// Whether a branch of this conditional has already been taken.
+    taken: bool,
+    /// Whether the current branch emits tokens.
+    emitting: bool,
+}
+
+/// For each token, whether a newline separates it from the previous token.
+/// Directives end just before the first token that starts a new line.
+fn line_starts(src: &str, tokens: &[Token]) -> Vec<bool> {
+    let bytes = src.as_bytes();
+    let mut prev_end = 0usize;
+    tokens
+        .iter()
+        .enumerate()
+        .map(|(index, token)| {
+            let start = (token.span.start as usize).min(bytes.len());
+            let starts = index == 0 || bytes[prev_end.min(start)..start].contains(&b'\n');
+            prev_end = token.span.end as usize;
+            starts
+        })
+        .collect()
+}
+
+/// Index of the first token at or after `i` that begins a new line (or Eof).
+fn line_end(starts: &[bool], tokens: &[Token], mut i: usize) -> usize {
+    while i < tokens.len() && !starts[i] && !matches!(tokens[i].kind, TokenKind::Eof) {
+        i += 1;
+    }
+    i
+}
+
+/// The directive argument at `i`, if it is an identifier on the directive line.
+fn directive_ident<'t>(tokens: &'t [Token], starts: &[bool], i: usize) -> Option<&'t str> {
+    tokens
+        .get(i)
+        .filter(|_| !starts[i])
+        .and_then(|token| token.kind.ident())
+}
+
+impl PpCtx<'_> {
     fn expand(&mut self, tokens: &[Token], from: &Path) -> Result<Vec<Token>, SyntaxError> {
+        let src = tokens
+            .first()
+            .and_then(|token| self.session.file(token.span.file))
+            .map(|file| file.src.clone())
+            .unwrap_or_default();
+        let starts = line_starts(&src, tokens);
+        let path_str = from.display().to_string();
+        let error = |span: Span, message: &str| SyntaxError::at(&path_str, &src, span, message);
         let mut out = Vec::new();
+        let mut conds: Vec<Cond> = Vec::new();
         let mut i = 0;
-        // skip-stack: true means currently emitting
-        let mut emitting = vec![true];
 
         while i < tokens.len() {
             if matches!(tokens[i].kind, TokenKind::Eof) {
                 break;
             }
-            if matches!(tokens[i].kind, TokenKind::Hash) {
-                i += 1;
-                let Some(name) = tokens
-                    .get(i)
-                    .and_then(|t| t.kind.ident().map(|s| s.to_string()))
-                else {
-                    return Err(SyntaxError::at(
-                        &from.display().to_string(),
-                        "",
-                        tokens.get(i).map(|t| t.span).unwrap_or(Span::dummy()),
-                        "expected preprocessor directive name",
-                    ));
-                };
-                i += 1;
-                match name.as_str() {
-                    "include" => {
-                        if !emitting.last().copied().unwrap_or(true) {
-                            self.skip_to_eol(tokens, &mut i);
-                            continue;
-                        }
-                        let Some(TokenKind::Str(inc)) = tokens.get(i).map(|t| t.kind.clone())
-                        else {
-                            return Err(SyntaxError::Io(format!(
-                                "{}: #include expects a string",
-                                from.display()
-                            )));
-                        };
-                        i += 1;
-                        self.expect_semi_or_eol(tokens, &mut i);
-                        let nested = self.include_file(from, &inc)?;
-                        out.extend(nested);
-                    }
-                    "define" => {
-                        if !emitting.last().copied().unwrap_or(true) {
-                            self.skip_to_eol(tokens, &mut i);
-                            continue;
-                        }
-                        let Some(ident) = tokens
-                            .get(i)
-                            .and_then(|t| t.kind.ident().map(str::to_string))
-                        else {
-                            return Err(SyntaxError::Io("#define needs a name".into()));
-                        };
-                        i += 1;
-                        let def_file = tokens.get(i.saturating_sub(1)).map(|t| t.span.file);
-                        let def_line = tokens.get(i).and_then(|t| {
-                            let f = self.session.file(t.span.file)?;
-                            Some(crate::error::line_col(&f.src, t.span.start as usize).0)
-                        });
-                        let mut body = Vec::new();
-                        while i < tokens.len()
-                            && !matches!(tokens[i].kind, TokenKind::Eof)
-                            && !at_directive(&tokens, i)
-                        {
-                            if matches!(tokens[i].kind, TokenKind::Hash) {
-                                break;
-                            }
-                            if let Some(file) = self.session.file(tokens[i].span.file) {
-                                let line = crate::error::line_col(
-                                    &file.src,
-                                    tokens[i].span.start as usize,
-                                )
-                                .0;
-                                if Some(tokens[i].span.file) == def_file
-                                    && def_line.is_some_and(|dl| line > dl)
-                                {
-                                    break;
-                                }
-                            }
-                            if matches!(tokens[i].kind, TokenKind::Semicolon) {
-                                // `;` on the same line is part of some TOS macros; still stop.
-                                i += 1;
-                                break;
-                            }
-                            body.push(tokens[i].clone());
-                            i += 1;
-                        }
-                        self.defines.insert(ident, body);
-                    }
-                    "ifdef" | "ifndef" | "if" => {
-                        let cond = self.eval_if(&name, tokens, &mut i);
-                        let parent = emitting.last().copied().unwrap_or(true);
-                        emitting.push(parent && cond);
-                    }
-                    "else" => {
-                        self.skip_to_eol(tokens, &mut i);
-                        if let Some(last) = emitting.last_mut() {
-                            *last = !*last;
-                            // if parent is off, stay off
-                        }
-                        if emitting.len() >= 2 && !emitting[emitting.len() - 2] {
-                            if let Some(last) = emitting.last_mut() {
-                                *last = false;
-                            }
-                        }
-                    }
-                    "endif" => {
-                        self.skip_to_eol(tokens, &mut i);
-                        emitting.pop();
-                        if emitting.is_empty() {
-                            emitting.push(true);
-                        }
-                    }
-                    // Ignored compiler directives (TempleOS leftover).
-                    "help_index" | "help_file" | "assert" | "exe" => {
-                        self.skip_balanced_or_eol(tokens, &mut i, &name);
-                    }
-                    _ => {
-                        self.skip_to_eol(tokens, &mut i);
-                    }
+            let emitting = conds.last().is_none_or(|cond| cond.emitting);
+            if !matches!(tokens[i].kind, TokenKind::Hash) {
+                if emitting {
+                    self.emit(&tokens[i], &mut out, &mut Vec::new());
                 }
-                continue;
-            }
-
-            if !emitting.last().copied().unwrap_or(true) {
                 i += 1;
                 continue;
             }
 
-            if let Some(ident) = tokens[i].kind.ident() {
-                if let Some(body) = self.defines.get(ident).cloned() {
-                    out.extend(body);
-                    i += 1;
-                    continue;
-                }
-            }
-            out.push(tokens[i].clone());
+            let hash = tokens[i].span;
             i += 1;
+            let Some(name) = directive_ident(tokens, &starts, i).map(str::to_string) else {
+                return Err(error(hash, "expected preprocessor directive name"));
+            };
+            i += 1;
+            match name.as_str() {
+                "include" if emitting => {
+                    let Some(TokenKind::Str(inc)) = tokens
+                        .get(i)
+                        .filter(|_| !starts[i])
+                        .map(|token| token.kind.clone())
+                    else {
+                        return Err(error(hash, "#include expects a string"));
+                    };
+                    i += 1;
+                    let nested = self.include_file(from, &inc)?;
+                    out.extend(nested);
+                    i = line_end(&starts, tokens, i);
+                }
+                "define" if emitting => {
+                    let Some(ident) = directive_ident(tokens, &starts, i).map(str::to_string)
+                    else {
+                        return Err(error(hash, "#define needs a name"));
+                    };
+                    i += 1;
+                    let mut body = Vec::new();
+                    while i < tokens.len()
+                        && !starts[i]
+                        && !matches!(tokens[i].kind, TokenKind::Eof)
+                    {
+                        if matches!(tokens[i].kind, TokenKind::Semicolon) {
+                            // A `;` on the define line ends the body (TOS macros).
+                            i += 1;
+                            break;
+                        }
+                        body.push(tokens[i].clone());
+                        i += 1;
+                    }
+                    self.defines.insert(ident, body);
+                }
+                "undef" if emitting => {
+                    if let Some(ident) = directive_ident(tokens, &starts, i) {
+                        self.defines.remove(ident);
+                    }
+                    i = line_end(&starts, tokens, i);
+                }
+                "ifdef" | "ifndef" | "if" => {
+                    let end = line_end(&starts, tokens, i);
+                    let cond = self
+                        .eval_if(&name, &tokens[i..end])
+                        .ok_or_else(|| error(hash, "unsupported #if expression"))?;
+                    i = end;
+                    let cond = emitting && cond;
+                    conds.push(Cond {
+                        parent: emitting,
+                        taken: cond,
+                        emitting: cond,
+                    });
+                }
+                "else" => {
+                    i = line_end(&starts, tokens, i);
+                    if let Some(cond) = conds.last_mut() {
+                        cond.emitting = cond.parent && !cond.taken;
+                        cond.taken = true;
+                    }
+                }
+                "endif" => {
+                    i = line_end(&starts, tokens, i);
+                    conds.pop();
+                }
+                // `#exe { ... }` is compile-time code, which is unsupported: skip it.
+                "exe" => skip_exe_block(tokens, &mut i),
+                // Ignored compiler directives (`#help_index`, `#assert`, ...) and
+                // `#include`/`#define` inside a disabled region.
+                _ => i = line_end(&starts, tokens, i),
+            }
         }
         Ok(out)
     }
 
-    fn eval_if(&mut self, kind: &str, tokens: &[Token], i: &mut usize) -> bool {
-        match kind {
-            "ifdef" => {
-                let name = tokens
-                    .get(*i)
-                    .and_then(|t| t.kind.ident().map(str::to_string));
-                if name.is_some() {
-                    *i += 1;
-                }
-                self.skip_to_eol(tokens, i);
-                name.is_some_and(|n| self.defines.contains_key(&n))
+    /// Emit `token`, expanding object-like macros recursively. `active` holds
+    /// macros currently being expanded so self-references stay literal.
+    fn emit(&self, token: &Token, out: &mut Vec<Token>, active: &mut Vec<String>) {
+        if let Some(name) = token.kind.ident()
+            && !active.iter().any(|item| item == name)
+            && let Some(body) = self.defines.get(name)
+        {
+            active.push(name.to_string());
+            for item in body {
+                self.emit(item, out, active);
             }
-            "ifndef" => {
-                let name = tokens
-                    .get(*i)
-                    .and_then(|t| t.kind.ident().map(str::to_string));
-                if name.is_some() {
-                    *i += 1;
-                }
-                self.skip_to_eol(tokens, i);
-                name.is_none_or(|n| !self.defines.contains_key(&n))
-            }
-            _ => {
-                // `#if 0` / `#if 1` / `#if defined(X)`
-                let mut val = true;
-                if let Some(tok) = tokens.get(*i) {
-                    match &tok.kind {
-                        TokenKind::Int(n) => val = *n != 0,
-                        TokenKind::Ident(s) if s == "defined" => {
-                            *i += 1;
-                            let name;
-                            if matches!(tokens.get(*i).map(|t| &t.kind), Some(TokenKind::LParen)) {
-                                *i += 1;
-                                name = tokens
-                                    .get(*i)
-                                    .and_then(|t| t.kind.ident().map(str::to_string));
-                                *i += 1;
-                                if matches!(
-                                    tokens.get(*i).map(|t| &t.kind),
-                                    Some(TokenKind::RParen)
-                                ) {
-                                    *i += 1;
-                                }
-                            } else {
-                                name = tokens
-                                    .get(*i)
-                                    .and_then(|t| t.kind.ident().map(str::to_string));
-                                *i += 1;
-                            }
-                            val = name.is_some_and(|n| self.defines.contains_key(&n));
-                        }
-                        _ => val = true,
-                    }
-                }
-                self.skip_to_eol(tokens, i);
-                val
-            }
-        }
-    }
-
-    fn skip_to_eol(&self, tokens: &[Token], i: &mut usize) {
-        // Without line numbers on every token, skip until Hash or Eof — but that
-        // would swallow the next directive. Directives are themselves Hash, so
-        // stop before the next Hash. For `#define` we already consumed the body.
-        // For `#include "x"` we consumed the string. Remaining junk until `;` or Hash.
-        while *i < tokens.len() {
-            match tokens[*i].kind {
-                TokenKind::Hash | TokenKind::Eof => break,
-                TokenKind::Semicolon => {
-                    *i += 1;
-                    break;
-                }
-                _ => *i += 1,
-            }
-        }
-    }
-
-    fn skip_balanced_or_eol(&self, tokens: &[Token], i: &mut usize, name: &str) {
-        if name == "exe" {
-            // `#exe { ... }` — skip a brace block if present.
-            while *i < tokens.len()
-                && !matches!(
-                    tokens[*i].kind,
-                    TokenKind::LBrace | TokenKind::Hash | TokenKind::Eof
-                )
-            {
-                *i += 1;
-            }
-            if matches!(tokens.get(*i).map(|t| &t.kind), Some(TokenKind::LBrace)) {
-                let mut depth = 0;
-                while *i < tokens.len() {
-                    match tokens[*i].kind {
-                        TokenKind::LBrace => depth += 1,
-                        TokenKind::RBrace => {
-                            depth -= 1;
-                            *i += 1;
-                            if depth == 0 {
-                                break;
-                            }
-                            continue;
-                        }
-                        TokenKind::Eof => break,
-                        _ => {}
-                    }
-                    *i += 1;
-                }
-            }
+            active.pop();
             return;
         }
-        self.skip_to_eol(tokens, i);
+        out.push(token.clone());
     }
 
-    fn expect_semi_or_eol(&self, tokens: &[Token], i: &mut usize) {
-        if matches!(tokens.get(*i).map(|t| &t.kind), Some(TokenKind::Semicolon)) {
-            *i += 1;
+    /// Evaluate a conditional directive's line. `None` means the `#if`
+    /// expression could not be evaluated.
+    fn eval_if(&self, kind: &str, line: &[Token]) -> Option<bool> {
+        let name = line.first().and_then(|token| token.kind.ident());
+        match kind {
+            "ifdef" => Some(name.is_some_and(|name| self.defines.contains_key(name))),
+            "ifndef" => Some(name.is_none_or(|name| !self.defines.contains_key(name))),
+            _ => {
+                let mut expanded = Vec::new();
+                let mut index = 0;
+                while index < line.len() {
+                    if line[index].kind.ident() == Some("defined") {
+                        index += 1;
+                        let parens = matches!(
+                            line.get(index).map(|token| &token.kind),
+                            Some(TokenKind::LParen)
+                        );
+                        if parens {
+                            index += 1;
+                        }
+                        let defined = line
+                            .get(index)
+                            .and_then(|token| token.kind.ident())
+                            .is_some_and(|name| self.defines.contains_key(name));
+                        index += 1;
+                        if parens
+                            && matches!(
+                                line.get(index).map(|token| &token.kind),
+                                Some(TokenKind::RParen)
+                            )
+                        {
+                            index += 1;
+                        }
+                        expanded.push(TokenKind::Int(i64::from(defined)));
+                        continue;
+                    }
+                    let mut tokens = Vec::new();
+                    self.emit(&line[index], &mut tokens, &mut Vec::new());
+                    expanded.extend(tokens.into_iter().map(|token| token.kind));
+                    index += 1;
+                }
+                let mut expr = CondExpr {
+                    tokens: &expanded,
+                    pos: 0,
+                };
+                let value = expr.binary(1)?;
+                (expr.pos == expanded.len()).then_some(value != 0)
+            }
         }
     }
 
@@ -411,8 +428,119 @@ impl<'a> PpCtx<'a> {
     }
 }
 
-fn at_directive(tokens: &[Token], i: usize) -> bool {
-    matches!(tokens.get(i).map(|t| &t.kind), Some(TokenKind::Hash))
+/// Skip `#exe { ... }` including its balanced brace block.
+fn skip_exe_block(tokens: &[Token], i: &mut usize) {
+    while *i < tokens.len()
+        && !matches!(
+            tokens[*i].kind,
+            TokenKind::LBrace | TokenKind::Hash | TokenKind::Eof
+        )
+    {
+        *i += 1;
+    }
+    if !matches!(tokens.get(*i).map(|t| &t.kind), Some(TokenKind::LBrace)) {
+        return;
+    }
+    let mut depth = 0usize;
+    while *i < tokens.len() {
+        match tokens[*i].kind {
+            TokenKind::LBrace => depth += 1,
+            TokenKind::RBrace => {
+                depth = depth.saturating_sub(1);
+                *i += 1;
+                if depth == 0 {
+                    return;
+                }
+                continue;
+            }
+            TokenKind::Eof => return,
+            _ => {}
+        }
+        *i += 1;
+    }
+}
+
+/// Integer constant expressions for `#if`. Unknown identifiers are 0, as in C.
+struct CondExpr<'t> {
+    tokens: &'t [TokenKind],
+    pos: usize,
+}
+
+impl CondExpr<'_> {
+    fn next(&mut self) -> Option<&TokenKind> {
+        let token = self.tokens.get(self.pos)?;
+        self.pos += 1;
+        Some(token)
+    }
+
+    fn primary(&mut self) -> Option<i64> {
+        match self.next()? {
+            TokenKind::Int(value) | TokenKind::Char(value) => Some(*value),
+            TokenKind::Ident(_) => Some(0),
+            TokenKind::LParen => {
+                let value = self.binary(1)?;
+                matches!(self.next()?, TokenKind::RParen).then_some(value)
+            }
+            TokenKind::Bang => Some(i64::from(self.primary()? == 0)),
+            TokenKind::Minus => Some(self.primary()?.wrapping_neg()),
+            TokenKind::Plus => self.primary(),
+            TokenKind::Tilde => Some(!self.primary()?),
+            _ => None,
+        }
+    }
+
+    fn precedence(kind: &TokenKind) -> Option<u8> {
+        Some(match kind {
+            TokenKind::OrOr => 1,
+            TokenKind::AndAnd => 2,
+            TokenKind::Pipe => 3,
+            TokenKind::Caret => 4,
+            TokenKind::Amp => 5,
+            TokenKind::EqEq | TokenKind::NotEq => 6,
+            TokenKind::Lt | TokenKind::Le | TokenKind::Gt | TokenKind::Ge => 7,
+            TokenKind::Shl | TokenKind::Shr => 8,
+            TokenKind::Plus | TokenKind::Minus => 9,
+            TokenKind::Star | TokenKind::Slash | TokenKind::Percent => 10,
+            _ => return None,
+        })
+    }
+
+    fn binary(&mut self, min: u8) -> Option<i64> {
+        let mut lhs = self.primary()?;
+        while let Some(op) = self.tokens.get(self.pos) {
+            let Some(precedence) = Self::precedence(op) else {
+                break;
+            };
+            if precedence < min {
+                break;
+            }
+            let op = op.clone();
+            self.pos += 1;
+            let rhs = self.binary(precedence + 1)?;
+            lhs = match op {
+                TokenKind::OrOr => i64::from(lhs != 0 || rhs != 0),
+                TokenKind::AndAnd => i64::from(lhs != 0 && rhs != 0),
+                TokenKind::Pipe => lhs | rhs,
+                TokenKind::Caret => lhs ^ rhs,
+                TokenKind::Amp => lhs & rhs,
+                TokenKind::EqEq => i64::from(lhs == rhs),
+                TokenKind::NotEq => i64::from(lhs != rhs),
+                TokenKind::Lt => i64::from(lhs < rhs),
+                TokenKind::Le => i64::from(lhs <= rhs),
+                TokenKind::Gt => i64::from(lhs > rhs),
+                TokenKind::Ge => i64::from(lhs >= rhs),
+                TokenKind::Shl => lhs.wrapping_shl(rhs as u32),
+                TokenKind::Shr => lhs.wrapping_shr(rhs as u32),
+                TokenKind::Plus => lhs.wrapping_add(rhs),
+                TokenKind::Minus => lhs.wrapping_sub(rhs),
+                TokenKind::Star => lhs.wrapping_mul(rhs),
+                TokenKind::Slash => lhs.checked_div(rhs)?,
+                TokenKind::Percent => lhs.checked_rem(rhs)?,
+                _ => return None,
+            };
+        }
+        Some(lhs)
+    }
 }
 
 fn resolve_include(from: &Path, inc: &str, opts: &PreprocessOpts) -> Result<PathBuf, SyntaxError> {
@@ -446,17 +574,20 @@ fn resolve_include(from: &Path, inc: &str, opts: &PreprocessOpts) -> Result<Path
 
 /// Lex a complete in-memory buffer (no includes). Used by tests and `--run` of snippets.
 pub fn lex_buffer(session: &mut Session, path: &str, src: &str) -> Result<Vec<Token>, SyntaxError> {
+    let opts = PreprocessOpts::default();
+    let (defines, mut out) = expand_prelude(session, &opts)?.unwrap_or_default();
     let id = session.add_file(PathBuf::from(path), src.to_string());
     let file = session.file(id.0).unwrap();
     let owned = file.src.clone();
     let mut ctx = PpCtx {
         session,
-        opts: &PreprocessOpts::default(),
-        defines: HashMap::new(),
+        opts: &opts,
+        defines,
         include_stack: vec![PathBuf::from(path)],
     };
     let tokens = Lexer::new(&owned, path, id.0).tokenize()?;
-    ctx.expand(&tokens, Path::new(path))
+    out.extend(ctx.expand(&tokens, Path::new(path))?);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -467,6 +598,63 @@ mod tests {
     fn decodes_cp437_and_ignores_appended_binary() {
         assert_eq!(CP437_HIGH.chars().count(), 128);
         assert_eq!(decode_cp437(b"F64 \xE3;\0\xFF\x00"), "F64 π;");
+    }
+
+    fn idents(src: &str) -> Vec<String> {
+        let mut session = Session::new();
+        lex_buffer(&mut session, "test.HC", src)
+            .unwrap()
+            .into_iter()
+            .filter_map(|token| match token.kind {
+                TokenKind::Ident(name) => Some(name),
+                TokenKind::Int(value) => Some(value.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn conditional_directives_end_at_the_line_break() {
+        let src =
+            "#define FOO 1\n#ifdef FOO\na;\n#else\nb;\n#endif\nc;\n#ifndef FOO\nd;\n#endif\ne;\n";
+        assert_eq!(idents(src), ["a", "c", "e"]);
+    }
+
+    #[test]
+    fn directives_without_semicolons_keep_the_next_statement() {
+        let src = "#help_index \"Games\"\na;\n#include_ignored\nb;\n";
+        assert_eq!(idents(src), ["a", "b"]);
+    }
+
+    #[test]
+    fn nested_conditionals_respect_disabled_parents() {
+        let src = "#ifdef NOPE\n#ifdef NOPE\na;\n#else\nb;\n#endif\n#else\nc;\n#endif\n";
+        assert_eq!(idents(src), ["c"]);
+    }
+
+    #[test]
+    fn macros_expand_recursively_without_self_reference_loops() {
+        let src = "#define A 2\n#define B A+1\n#define SELF SELF\nB; SELF;\n";
+        assert_eq!(idents(src), ["2", "1", "SELF"]);
+    }
+
+    #[test]
+    fn if_evaluates_constant_expressions() {
+        let src = "#define LEVEL 3\n#if !defined(FOO) && LEVEL*2>5\na;\n#else\nb;\n#endif\n#if defined FOO || (LEVEL-3)\nc;\n#endif\n";
+        assert_eq!(idents(src), ["a"]);
+    }
+
+    #[test]
+    fn undef_removes_a_macro() {
+        let src = "#define X 1\n#undef X\n#ifdef X\na;\n#endif\nX;\n";
+        assert_eq!(idents(src), ["X"]);
+    }
+
+    #[test]
+    fn unsupported_if_expressions_are_errors() {
+        let mut session = Session::new();
+        let error = lex_buffer(&mut session, "test.HC", "#if 1 +\na;\n#endif\n").unwrap_err();
+        assert!(error.to_string().contains("unsupported #if expression"));
     }
 
     #[test]

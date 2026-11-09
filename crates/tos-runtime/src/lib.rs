@@ -1,5 +1,10 @@
 //! Kernel-ish primitives HolyC programs call (`Print`, heaps, …).
 
+// `tos_*` functions are the HolyC ABI: generated code calls them with raw
+// pointers whose validity is the HolyC program's responsibility, exactly as on
+// TempleOS, and their parameter lists mirror the TempleOS prototypes.
+#![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+
 mod bit;
 mod env;
 mod except;
@@ -11,7 +16,7 @@ mod shell;
 mod task;
 mod time;
 
-pub use except::{tos_ClearExcept, tos_ExceptCh, tos_HasExcept, tos_Throw};
+pub use except::{except_hint_address, tos_ClearExcept, tos_ExceptCh, tos_HasExcept, tos_Throw};
 pub use shell::current_menu_source;
 use shell::{
     tos_AutoComplete, tos_DocClear, tos_DocCursor, tos_MenuPop, tos_MenuPush, tos_SettingsPop,
@@ -174,6 +179,8 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
         ("tos_Tri", tos_Tri as *const u8),
         ("tos_Saw", tos_Saw as *const u8),
         ("tos_boot", tos_boot as *const u8),
+        // Data, not a function: see `except::except_hint_address`.
+        ("tos_except_hint", except::except_hint_address()),
     ]
 }
 

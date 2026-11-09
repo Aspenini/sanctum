@@ -18,18 +18,35 @@ android {
         }
     }
 
+    // Release signing comes from Gradle properties or environment variables,
+    // never from the repository:
+    //   -Psanctum.keystore=/path/key.jks  (or SANCTUM_KEYSTORE)
+    //   -Psanctum.keystore.password=...   (or SANCTUM_KEYSTORE_PASSWORD)
+    //   -Psanctum.key.alias=...           (or SANCTUM_KEY_ALIAS)
+    //   -Psanctum.key.password=...        (or SANCTUM_KEY_PASSWORD)
+    fun setting(property: String, variable: String): String? =
+        providers.gradleProperty(property).orNull ?: System.getenv(variable)
+
+    val releaseKeystore = setting("sanctum.keystore", "SANCTUM_KEYSTORE")
     signingConfigs {
-        create("release") {
-            storeFile = rootProject.file("../crates/sanctum/android/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = setting("sanctum.keystore.password", "SANCTUM_KEYSTORE_PASSWORD")
+                keyAlias = setting("sanctum.key.alias", "SANCTUM_KEY_ALIAS")
+                keyPassword = setting("sanctum.key.password", "SANCTUM_KEY_PASSWORD")
+            }
         }
     }
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            signingConfig = if (releaseKeystore != null) {
+                signingConfigs.getByName("release")
+            } else {
+                logger.warn("sanctum.keystore is not set; signing release with the debug key")
+                signingConfigs.getByName("debug")
+            }
             isMinifyEnabled = false
         }
     }
@@ -65,9 +82,8 @@ val ndkBuild = tasks.register<Exec>("ndkBuild") {
     commandLine(
         "cargo", "apk", "--",
         "build",
-        "-p", "sanctum",
+        "-p", "sanctum-android",
         "--lib",
-        "--features", "android-backend",
         "--target", "aarch64-linux-android",
         "--profile", profile,
     )
@@ -79,7 +95,7 @@ val copyJniLib = tasks.register<Sync>("copyJniLib") {
     val isRelease = gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
     val profile = if (isRelease) "release" else "debug"
     dependsOn(ndkBuild)
-    from(rootDir.parentFile.resolve("target/aarch64-linux-android/$profile/libsanctum_core.so"))
+    from(rootDir.parentFile.resolve("target/aarch64-linux-android/$profile/libsanctum_android.so"))
     into("$projectDir/src/main/jniLibs/arm64-v8a")
 }
 

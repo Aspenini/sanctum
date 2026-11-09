@@ -1,0 +1,14 @@
+[package]
+name = "sanctum-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sanctum's UI-independent core: library, settings, input mapping, and the runner protocol client"
+
+[dependencies]
+holyc-syntax = { path = "../holyc-syntax" }
+directories.workspace = true
+gilrs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

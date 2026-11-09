@@ -7,4 +7,3 @@ description = "HolyC AST and type layout"
 
 [dependencies]
 holyc-syntax = { path = "../holyc-syntax" }
-thiserror.workspace = true

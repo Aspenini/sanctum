@@ -1,17 +1,21 @@
-use crate::controls::{Action, ControlRect, GamepadSource, InputEvent, InputRuntime};
-use crate::model::{self, LibraryEntry, SanctumConfig, ScaleMode, StorageMode, StoragePaths};
-use crate::runner::{RunnerEvent, RunnerSession};
+use crate::platform::{PickKind, Picker, Platform};
+use sanctum_core::client::{RunnerEvent, RunnerLauncher, RunnerSession};
+use sanctum_core::controls::{self, Action, ControlRect, GamepadSource, InputEvent, InputRuntime};
+use sanctum_core::model::{
+    self, LibraryEntry, SanctumConfig, ScaleMode, StorageMode, StoragePaths,
+};
+use sanctum_core::storage;
 use slint::platform::Key;
 use slint::{
     CloseRequestResponse, ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer,
     SharedString, Timer, TimerMode, VecModel,
 };
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 #[cfg(test)]
 use templeos_compat::host::input::{SCF_ALT, SCF_CTRL, SCF_SHIFT};
 use templeos_compat::host::input::{ascii_key_event, scan_flags};
@@ -58,22 +62,17 @@ fn apply_templeos_folder(state: &mut AppState, root: &Path) {
     }
 }
 
-#[cfg(all(target_os = "android", feature = "android-backend"))]
-fn apply_android_pick(
-    state: &mut AppState,
-    kind: crate::android_picker::PickerKind,
-    path: Option<&Path>,
-) {
-    use crate::android_picker::PickerKind;
+/// Apply the result of a pick started with [`request_pick`].
+fn apply_pick(state: &mut AppState, kind: PickKind, path: Option<&Path>) {
     let Some(path) = path else {
-        state.status = "Picker cancelled".into();
+        state.status = "Ready".into();
         return;
     };
     match kind {
-        PickerKind::LibraryFolder => state.add_library_folder(path),
-        PickerKind::TempleOsFolder => apply_templeos_folder(state, path),
-        PickerKind::HolyCFile => state.launch_direct(path),
-        PickerKind::CoverImage => {
+        PickKind::LibraryFolder => state.add_library_folder(path),
+        PickKind::TempleOsFolder => apply_templeos_folder(state, path),
+        PickKind::HolyCFile => state.launch_direct(path),
+        PickKind::CoverImage => {
             if let Some(id) = state.selected {
                 state.import_cover_from(id, path);
             }
@@ -81,31 +80,31 @@ fn apply_android_pick(
     }
 }
 
-#[cfg(not(all(target_os = "android", feature = "android-backend")))]
-fn pick_folder() -> Option<PathBuf> {
-    #[cfg(not(target_os = "android"))]
-    {
-        rfd::FileDialog::new().pick_folder()
+/// Ask the platform for a path and apply it when it arrives. Callers must not
+/// hold a borrow of `state`: desktop dialogs deliver before `pick` returns.
+fn request_pick(
+    picker: &Rc<dyn Picker>,
+    kind: PickKind,
+    ui: &slint::Weak<MainWindow>,
+    game: &Option<slint::Weak<GameWindow>>,
+    state: &Rc<RefCell<AppState>>,
+) {
+    state.borrow_mut().status = match kind {
+        PickKind::LibraryFolder => "Pick a folder\u{2026}",
+        PickKind::TempleOsFolder => "Pick a TempleOS folder\u{2026}",
+        PickKind::HolyCFile => "Pick a HolyC file\u{2026}",
+        PickKind::CoverImage => "Pick a cover image\u{2026}",
     }
-    #[cfg(target_os = "android")]
-    {
-        None
-    }
-}
-
-#[cfg(not(all(target_os = "android", feature = "android-backend")))]
-fn pick_file(filter_name: &str, extensions: &[&str]) -> Option<PathBuf> {
-    #[cfg(not(target_os = "android"))]
-    {
-        rfd::FileDialog::new()
-            .add_filter(filter_name, extensions)
-            .pick_file()
-    }
-    #[cfg(target_os = "android")]
-    {
-        let _ = (filter_name, extensions);
-        None
-    }
+    .into();
+    sync_from_weaks(ui, game, state);
+    let (ui, game, shared) = (ui.clone(), game.clone(), state.clone());
+    picker.pick(
+        kind,
+        Box::new(move |path| {
+            apply_pick(&mut shared.borrow_mut(), kind, path.as_deref());
+            sync_from_weaks(&ui, &game, &shared);
+        }),
+    );
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -129,6 +128,7 @@ struct EntryChoiceRequest {
 }
 
 struct AppState {
+    launcher: Box<dyn RunnerLauncher>,
     paths: StoragePaths,
     config: SanctumConfig,
     sort: Sort,
@@ -156,10 +156,41 @@ struct AppState {
     bind_open: bool,
     input: InputRuntime,
     library_dirty: bool,
+    /// Bumped whenever `log`, `menu`, or `frame` change.
+    log_revision: u64,
+    menu_revision: u64,
+    frame_revision: u64,
+    /// Revisions last pushed to the UI by `sync_runtime`.
+    synced: SyncedRevisions,
+    /// Decoded cover art keyed by path and modification time.
+    cover_cache: HashMap<PathBuf, (Option<SystemTime>, Image)>,
+}
+
+#[derive(Default)]
+struct SyncedRevisions {
+    log: Option<u64>,
+    menu: Option<u64>,
+    frame: Option<u64>,
+}
+
+/// Keep the program log bounded: a chatty program would otherwise grow it
+/// forever, and the whole log is handed to the UI when it changes.
+const LOG_LIMIT: usize = 256 * 1024;
+
+fn trim_log(log: &mut String) {
+    if log.len() <= LOG_LIMIT {
+        return;
+    }
+    let mut cut = log.len() - LOG_LIMIT / 2;
+    while !log.is_char_boundary(cut) {
+        cut += 1;
+    }
+    let cut = log[cut..].find('\n').map_or(cut, |line| cut + line + 1);
+    log.replace_range(..cut, "");
 }
 
 impl AppState {
-    fn new() -> Self {
+    fn new(launcher: Box<dyn RunnerLauncher>) -> Self {
         let paths = StoragePaths::detect().expect("Sanctum data directory is unavailable");
         let (mut config, recovery) = model::load_recovering(&paths).unwrap_or_default();
         config.storage_mode = if paths.portable {
@@ -168,6 +199,7 @@ impl AppState {
             StorageMode::PerUser
         };
         let mut state = Self {
+            launcher,
             paths,
             config,
             sort: Sort::Title,
@@ -198,6 +230,11 @@ impl AppState {
             bind_open: false,
             input: InputRuntime::new(),
             library_dirty: true,
+            log_revision: 0,
+            menu_revision: 0,
+            frame_revision: 0,
+            synced: SyncedRevisions::default(),
+            cover_cache: HashMap::new(),
         };
         state.config.input.ensure_defaults();
         state
@@ -358,7 +395,12 @@ impl AppState {
         if let Some(mut runner) = self.runner.take() {
             runner.kill();
         }
-        match RunnerSession::spawn(source, templeos_root.as_deref(), &self.paths.root) {
+        match RunnerSession::launch(
+            self.launcher.as_ref(),
+            source,
+            templeos_root.as_deref(),
+            &self.paths.root,
+        ) {
             Ok(runner) => {
                 self.cover_capture_started =
                     matches!(&target, RunTarget::Library(_)).then(Instant::now);
@@ -366,9 +408,12 @@ impl AppState {
                 self.runner = Some(runner);
                 self.status = "Starting".into();
                 self.log.clear();
+                self.log_revision += 1;
                 self.frame = None;
+                self.frame_revision += 1;
                 self.frame_sequence = 0;
                 self.menu = None;
+                self.menu_revision += 1;
                 if let Some(runner) = &self.runner {
                     let _ = runner.set_muted(self.config.muted);
                 }
@@ -410,34 +455,53 @@ impl AppState {
     }
 
     fn poll_runner(&mut self) {
+        let lifecycle = self.runner.as_mut().map(RunnerSession::update_lifecycle);
         let mut events = Vec::new();
         if let Some(runner) = &self.runner {
             while let Some(event) = runner.try_recv() {
                 events.push(event);
             }
         }
-        for event in events {
+        // Only the newest frame of this tick is ever shown; skip converting
+        // older ones to RGBA.
+        let last_frame = events
+            .iter()
+            .rposition(|event| matches!(event, RunnerEvent::Frame { .. }));
+        for (index, event) in events.into_iter().enumerate() {
             match event {
                 RunnerEvent::Status(status) => self.status = status,
-                RunnerEvent::Log(text) => self.log.push_str(&text),
+                RunnerEvent::Log(text) => {
+                    self.log.push_str(&text);
+                    trim_log(&mut self.log);
+                    self.log_revision += 1;
+                }
                 RunnerEvent::Warning(text) => {
                     append_line(&mut self.log, &text);
+                    trim_log(&mut self.log);
+                    self.log_revision += 1;
                     self.status = "Running with warnings".into();
                 }
                 RunnerEvent::Error(text) => {
                     append_line(&mut self.log, &text);
+                    trim_log(&mut self.log);
+                    self.log_revision += 1;
                     self.status = "Error".into();
                 }
-                RunnerEvent::Menu(menu) => self.menu = menu,
+                RunnerEvent::Menu(menu) => {
+                    self.menu = menu;
+                    self.menu_revision += 1;
+                }
                 RunnerEvent::Exited(success) => {
                     self.status = if success { "Exited" } else { "Failed" }.into()
                 }
+                RunnerEvent::Frame { .. } if Some(index) != last_frame => {}
                 RunnerEvent::Frame {
                     sequence,
                     width,
                     height,
                     indexed,
                 } => {
+                    self.frame_revision += 1;
                     self.frame_sequence = sequence;
                     self.frame_width = width;
                     self.frame_height = height;
@@ -446,14 +510,12 @@ impl AppState {
                 }
             }
         }
-        if let Some(runner) = &mut self.runner {
-            match runner.update_lifecycle() {
-                Ok(true) => {}
-                Ok(false) => self.finish_runner(),
-                Err(error) => {
-                    self.status = format!("Runner error: {error}");
-                    self.finish_runner();
-                }
+        match lifecycle {
+            None | Some(Ok(true)) => {}
+            Some(Ok(false)) => self.finish_runner(),
+            Some(Err(error)) => {
+                self.status = format!("Runner error: {error}");
+                self.finish_runner();
             }
         }
     }
@@ -515,14 +577,6 @@ impl AppState {
             self.library_dirty = true;
             self.persist();
         }
-    }
-
-    #[cfg(not(all(target_os = "android", feature = "android-backend")))]
-    fn import_cover(&mut self, id: Uuid) {
-        let Some(source) = pick_file("Image", &["png", "jpg", "jpeg"]) else {
-            return;
-        };
-        self.import_cover_from(id, &source);
     }
 
     fn import_cover_from(&mut self, id: Uuid, source: &Path) {
@@ -623,27 +677,19 @@ macro_rules! simple_main_callback {
     }};
 }
 
-pub fn run() -> Result<(), slint::PlatformError> {
+pub fn run(platform: Platform) -> Result<(), slint::PlatformError> {
+    let Platform { launcher, picker } = platform;
+    let picker: Rc<dyn Picker> = Rc::from(picker);
     let ui = MainWindow::new()?;
     let game = if desktop_chrome() {
         Some(GameWindow::new()?)
     } else {
         None
     };
-    let state = Rc::new(RefCell::new(AppState::new()));
+    let state = Rc::new(RefCell::new(AppState::new(launcher)));
 
     sync_layout_mode(&ui);
-    #[cfg(all(target_os = "android", feature = "android-backend"))]
-    {
-        let weak = ui.as_weak();
-        let game_weak = game.as_ref().map(GameWindow::as_weak);
-        let shared = state.clone();
-        crate::android_picker::set_handler(Box::new(move |kind, path| {
-            apply_android_pick(&mut shared.borrow_mut(), kind, path.as_deref());
-            sync_from_weaks(&weak, &game_weak, &shared);
-        }));
-    }
-    install_main_callbacks(&ui, game.as_ref(), &state);
+    install_main_callbacks(&ui, game.as_ref(), &state, &picker);
     if let Some(game) = game.as_ref() {
         install_game_callbacks(&ui, game, &state);
     }
@@ -710,46 +756,27 @@ fn install_main_callbacks(
     ui: &MainWindow,
     game: Option<&GameWindow>,
     state: &Rc<RefCell<AppState>>,
+    picker: &Rc<dyn Picker>,
 ) {
     let weak = ui.as_weak();
     let game_weak = game.map(GameWindow::as_weak);
     let shared = state.clone();
+    let picker_ = picker.clone();
     ui.on_add_library(move || {
-        #[cfg(all(target_os = "android", feature = "android-backend"))]
-        {
-            shared.borrow_mut().status = "Pick a folder…".into();
-            crate::android_picker::begin(crate::android_picker::PickerKind::LibraryFolder);
-            sync_from_weaks(&weak, &game_weak, &shared);
-            return;
-        }
-        #[cfg(not(all(target_os = "android", feature = "android-backend")))]
-        {
-            if let Some(root) = pick_folder() {
-                shared.borrow_mut().add_library_folder(&root);
-            }
-            sync_from_weaks(&weak, &game_weak, &shared);
-        }
+        request_pick(
+            &picker_,
+            PickKind::LibraryFolder,
+            &weak,
+            &game_weak,
+            &shared,
+        )
     });
 
     let weak = ui.as_weak();
     let game_weak = game.map(GameWindow::as_weak);
     let shared = state.clone();
-    ui.on_run_file(move || {
-        #[cfg(all(target_os = "android", feature = "android-backend"))]
-        {
-            shared.borrow_mut().status = "Pick a HolyC file…".into();
-            crate::android_picker::begin(crate::android_picker::PickerKind::HolyCFile);
-            sync_from_weaks(&weak, &game_weak, &shared);
-            return;
-        }
-        #[cfg(not(all(target_os = "android", feature = "android-backend")))]
-        {
-            if let Some(path) = pick_file("HolyC", &["HC", "hc"]) {
-                shared.borrow_mut().launch_direct(&path);
-            }
-            sync_from_weaks(&weak, &game_weak, &shared);
-        }
-    });
+    let picker_ = picker.clone();
+    ui.on_run_file(move || request_pick(&picker_, PickKind::HolyCFile, &weak, &game_weak, &shared));
 
     simple_main_callback!(
         ui,
@@ -829,19 +856,13 @@ fn install_main_callbacks(
         sync_from_weaks(&weak, &game_weak, &shared);
     });
 
-    simple_main_callback!(ui, state, on_choose_cover, |state: &mut AppState| {
-        let Some(id) = state.selected else {
-            return;
-        };
-        #[cfg(all(target_os = "android", feature = "android-backend"))]
-        {
-            let _ = id;
-            state.status = "Pick a cover image…".into();
-            crate::android_picker::begin(crate::android_picker::PickerKind::CoverImage);
-        }
-        #[cfg(not(all(target_os = "android", feature = "android-backend")))]
-        {
-            state.import_cover(id);
+    let weak = ui.as_weak();
+    let game_weak = game.map(GameWindow::as_weak);
+    let shared = state.clone();
+    let picker_ = picker.clone();
+    ui.on_choose_cover(move || {
+        if shared.borrow().selected.is_some() {
+            request_pick(&picker_, PickKind::CoverImage, &weak, &game_weak, &shared);
         }
     });
     simple_main_callback!(ui, state, on_remove_selected, |state: &mut AppState| {
@@ -900,21 +921,15 @@ fn install_main_callbacks(
     let weak = ui.as_weak();
     let game_weak = game.map(GameWindow::as_weak);
     let shared = state.clone();
+    let picker_ = picker.clone();
     ui.on_choose_templeos(move || {
-        #[cfg(all(target_os = "android", feature = "android-backend"))]
-        {
-            shared.borrow_mut().status = "Pick a TempleOS folder…".into();
-            crate::android_picker::begin(crate::android_picker::PickerKind::TempleOsFolder);
-            sync_from_weaks(&weak, &game_weak, &shared);
-            return;
-        }
-        #[cfg(not(all(target_os = "android", feature = "android-backend")))]
-        {
-            if let Some(root) = pick_folder() {
-                apply_templeos_folder(&mut shared.borrow_mut(), &root);
-            }
-            sync_from_weaks(&weak, &game_weak, &shared);
-        }
+        request_pick(
+            &picker_,
+            PickKind::TempleOsFolder,
+            &weak,
+            &game_weak,
+            &shared,
+        )
     });
 
     simple_main_callback!(
@@ -969,7 +984,7 @@ fn install_main_callbacks(
             };
             state.config.storage_mode = target;
             state.persist();
-            match migrate_storage(&state.paths, target == StorageMode::Portable) {
+            match storage::migrate(&state.paths, target == StorageMode::Portable) {
                 Ok(()) => match std::env::current_exe()
                     .and_then(|exe| std::process::Command::new(exe).spawn())
                 {
@@ -1426,7 +1441,7 @@ fn sync_controls(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             label: format!(
                 "{} → {}",
                 item.source.label(),
-                crate::controls::action_label(&item.action)
+                controls::action_label(&item.action)
             )
             .into(),
         })
@@ -1454,14 +1469,10 @@ fn sync_controls(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             label: "Mouse right".into(),
         },
     ];
-    bind_choices.extend(
-        crate::controls::named_keys()
-            .into_iter()
-            .map(|key| BindChoice {
-                id: key.name.into(),
-                label: format!("Key {}", key.label).into(),
-            }),
-    );
+    bind_choices.extend(controls::named_keys().into_iter().map(|key| BindChoice {
+        id: key.name.into(),
+        label: format!("Key {}", key.label).into(),
+    }));
     ui.set_bind_choices(ModelRc::new(VecModel::from(bind_choices)));
     ui.set_bind_title(state.bind_target.as_deref().unwrap_or("Bind").into());
     ui.set_capture_hint(
@@ -1502,7 +1513,8 @@ fn sync_main_only(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
     );
     ui.set_portable_available(
         desktop_chrome()
-            && (state.paths.portable || directory_is_writable(&state.paths.executable_dir)),
+            && (state.paths.portable
+                || storage::directory_is_writable(&state.paths.executable_dir)),
     );
     ui.set_templeos_path(
         state
@@ -1552,7 +1564,13 @@ fn sync_main_only(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
 }
 
 fn sync_runtime(ui: &MainWindow, game: Option<&GameWindow>, state: &Rc<RefCell<AppState>>) {
-    let state = state.borrow();
+    let mut state = state.borrow_mut();
+    let log_changed = state.synced.log != Some(state.log_revision);
+    let menu_changed = state.synced.menu != Some(state.menu_revision);
+    let frame_changed = state.synced.frame != Some(state.frame_revision);
+    state.synced.log = Some(state.log_revision);
+    state.synced.menu = Some(state.menu_revision);
+    state.synced.frame = Some(state.frame_revision);
     let running = state.runner.is_some();
     ui.set_running(running);
     ui.set_status(state.status.clone().into());
@@ -1560,7 +1578,9 @@ fn sync_runtime(ui: &MainWindow, game: Option<&GameWindow>, state: &Rc<RefCell<A
     ui.set_muted(state.config.muted);
     ui.set_fullscreen(desktop_chrome() && state.fullscreen);
     ui.set_log_open(state.log_open);
-    ui.set_program_log(state.log.clone().into());
+    if log_changed {
+        ui.set_program_log(state.log.as_str().into());
+    }
     ui.set_frame_ready(state.frame.is_some());
     ui.set_frame_width(state.frame_width as i32);
     ui.set_frame_height(state.frame_height as i32);
@@ -1572,19 +1592,21 @@ fn sync_runtime(ui: &MainWindow, game: Option<&GameWindow>, state: &Rc<RefCell<A
         game.set_status(state.status.clone().into());
         game.set_muted(state.config.muted);
         game.set_fullscreen(state.fullscreen);
-        if let Some(frame) = &state.frame {
+        if let Some(frame) = state.frame.as_ref().filter(|_| frame_changed) {
             ui.set_game_frame(frame.clone());
             game.set_game_frame(frame.clone());
         }
         if !running {
             let _ = game.hide();
         }
-    } else if let Some(frame) = &state.frame {
+    } else if let Some(frame) = state.frame.as_ref().filter(|_| frame_changed) {
         ui.set_game_frame(frame.clone());
     }
-    ui.set_menu_items(ModelRc::new(VecModel::from(parse_menu(
-        state.menu.as_deref().unwrap_or(""),
-    ))));
+    if menu_changed {
+        ui.set_menu_items(ModelRc::new(VecModel::from(parse_menu(
+            state.menu.as_deref().unwrap_or(""),
+        ))));
+    }
 }
 
 fn sync_library(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
@@ -1605,13 +1627,14 @@ fn sync_library(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         Sort::Recent => rhs.last_played.cmp(&lhs.last_played),
         Sort::Added => rhs.added_at.cmp(&lhs.added_at),
     });
+    let mut cover_cache = std::mem::take(&mut state.cover_cache);
     let games: Vec<GameItem> = entries
         .into_iter()
         .map(|item| {
             let cover = item
                 .cover
                 .as_ref()
-                .and_then(|path| Image::load_from_path(path).ok());
+                .and_then(|path| cached_cover(&mut cover_cache, path));
             let needs_entrypoint = item.entrypoint.as_os_str().is_empty();
             let source_path = if needs_entrypoint {
                 item.project_root.clone()
@@ -1630,8 +1653,25 @@ fn sync_library(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
             }
         })
         .collect();
+    state.cover_cache = cover_cache;
     ui.set_games(ModelRc::new(VecModel::from(games)));
     state.library_dirty = false;
+}
+
+/// Load cover art, reusing the decoded image while the file is unchanged.
+fn cached_cover(
+    cache: &mut HashMap<PathBuf, (Option<SystemTime>, Image)>,
+    path: &Path,
+) -> Option<Image> {
+    let modified = fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    if let Some((stamp, image)) = cache.get(path)
+        && *stamp == modified
+    {
+        return Some(image.clone());
+    }
+    let image = Image::load_from_path(path).ok()?;
+    cache.insert(path.to_path_buf(), (modified, image.clone()));
+    Some(image)
 }
 
 fn toggle_detached(ui: &MainWindow, game: &GameWindow, state: &Rc<RefCell<AppState>>) {
@@ -1806,102 +1846,21 @@ fn map_slint_special_key(text: &str, shift: bool, ctrl: bool, alt: bool) -> Opti
     }
 }
 
-fn copy_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(destination)?;
-    for item in fs::read_dir(source)? {
-        let item = item?;
-        let target = destination.join(item.file_name());
-        if item.file_type()?.is_dir() {
-            copy_tree(&item.path(), &target)?;
-        } else {
-            fs::copy(item.path(), target)?;
-        }
-    }
-    Ok(())
-}
-
-fn tree_manifest(root: &Path) -> std::io::Result<Vec<(PathBuf, u64)>> {
-    fn visit(root: &Path, current: &Path, files: &mut Vec<(PathBuf, u64)>) -> std::io::Result<()> {
-        for item in fs::read_dir(current)? {
-            let item = item?;
-            if item.file_type()?.is_dir() {
-                visit(root, &item.path(), files)?;
-            } else {
-                files.push((
-                    item.path()
-                        .strip_prefix(root)
-                        .unwrap_or(&item.path())
-                        .to_path_buf(),
-                    item.metadata()?.len(),
-                ));
-            }
-        }
-        Ok(())
-    }
-    let mut files = Vec::new();
-    visit(root, root, &mut files)?;
-    files.sort();
-    Ok(files)
-}
-
-fn directory_is_writable(directory: &Path) -> bool {
-    let probe = directory.join(format!(".sanctum-write-test-{}", Uuid::new_v4()));
-    match fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-    {
-        Ok(_) => fs::remove_file(probe).is_ok(),
-        Err(_) => false,
-    }
-}
-
-fn migrate_storage(paths: &StoragePaths, portable: bool) -> std::io::Result<()> {
-    let destination = if portable {
-        paths.executable_dir.join("SanctumData")
-    } else {
-        directories::ProjectDirs::from_path(PathBuf::from("Sanctum"))
-            .ok_or_else(|| std::io::Error::other("user data directory unavailable"))?
-            .data_local_dir()
-            .to_path_buf()
-    };
-    if destination != paths.root {
-        let staging = destination.with_extension(format!("migrating-{}", Uuid::new_v4()));
-        let previous = destination.with_extension("previous");
-        if staging.exists() {
-            fs::remove_dir_all(&staging)?;
-        }
-        copy_tree(&paths.root, &staging)?;
-        if tree_manifest(&paths.root)? != tree_manifest(&staging)? {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(std::io::Error::other("copied data failed verification"));
-        }
-        if previous.exists() {
-            fs::remove_dir_all(&previous)?;
-        }
-        if destination.exists() {
-            fs::rename(&destination, &previous)?;
-        }
-        if let Err(error) = fs::rename(&staging, &destination) {
-            if previous.exists() && !destination.exists() {
-                let _ = fs::rename(&previous, &destination);
-            }
-            return Err(error);
-        }
-    }
-    let marker = paths.executable_dir.join("portable.mode");
-    if portable {
-        fs::write(marker, b"portable\n")
-    } else if marker.exists() {
-        fs::remove_file(marker)
-    } else {
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn program_log_stays_bounded_and_keeps_whole_recent_lines() {
+        let mut log = String::new();
+        for line in 0..100_000 {
+            log.push_str(&format!("line {line}\n"));
+            trim_log(&mut log);
+        }
+        assert!(log.len() <= LOG_LIMIT);
+        assert!(log.starts_with("line "));
+        assert!(log.ends_with("line 99999\n"));
+    }
 
     #[test]
     fn maps_templeos_special_keys_and_modifiers() {

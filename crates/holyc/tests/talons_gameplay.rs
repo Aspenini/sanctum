@@ -28,6 +28,10 @@ fn talons_lowers_claws_and_catches_a_fish() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../TempleOS/Demo/Games/Talons.HC");
     if !path.is_file() {
+        assert!(
+            std::env::var_os("SANCTUM_REQUIRE_TEMPLEOS").is_none(),
+            "SANCTUM_REQUIRE_TEMPLEOS is set but the TempleOS tree is absent"
+        );
         eprintln!(
             "skipping Talons gameplay test: {} is absent",
             path.display()

@@ -54,6 +54,10 @@ fn tictactoe_plays_a_winning_column_for_x() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../TempleOS/Demo/Games/TicTacToe.HC");
     if !path.is_file() {
+        assert!(
+            std::env::var_os("SANCTUM_REQUIRE_TEMPLEOS").is_none(),
+            "SANCTUM_REQUIRE_TEMPLEOS is set but the TempleOS tree is absent"
+        );
         eprintln!(
             "skipping TicTacToe gameplay test: {} is absent",
             path.display()

@@ -7,7 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 static PERSISTENT: AtomicBool = AtomicBool::new(false);
 static DATA_ROOT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
@@ -38,7 +38,7 @@ pub fn set_data_root(root: Option<PathBuf>) {
     *DATA_ROOT
         .get_or_init(|| Mutex::new(None))
         .lock()
-        .expect("registry data root poisoned") = root;
+        .unwrap_or_else(PoisonError::into_inner) = root;
 }
 
 pub fn reset() {
@@ -70,7 +70,7 @@ fn registry_root() -> Option<PathBuf> {
     if let Some(path) = DATA_ROOT
         .get_or_init(|| Mutex::new(None))
         .lock()
-        .expect("registry data root poisoned")
+        .unwrap_or_else(PoisonError::into_inner)
         .clone()
     {
         return Some(path.join("registry"));

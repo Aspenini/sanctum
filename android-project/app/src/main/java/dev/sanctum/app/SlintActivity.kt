@@ -1,8 +1,10 @@
 package dev.sanctum.app
 
+import android.app.ActivityManager
 import android.app.NativeActivity
 import android.content.Intent
 import android.net.Uri
+import android.os.Process
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import java.io.File
@@ -11,7 +13,7 @@ import java.io.FileOutputStream
 class SlintActivity : NativeActivity() {
     companion object {
         init {
-            System.loadLibrary("sanctum_core")
+            System.loadLibrary("sanctum_android")
         }
 
         const val REQ_FOLDER = 1
@@ -20,6 +22,42 @@ class SlintActivity : NativeActivity() {
     }
 
     private external fun nativeOnPicked(requestCode: Int, path: String?)
+
+    /** Called from Rust: run one HolyC program in a fresh `:runner` process. */
+    @Suppress("unused")
+    fun startRunner(entry: String, address: String, token: String, templeosRoot: String?, dataRoot: String) {
+        // Never let two programs share a process.
+        stopRunner()
+        val intent = Intent(this, RunnerService::class.java).apply {
+            putExtra(RunnerService.EXTRA_ENTRY, entry)
+            putExtra(RunnerService.EXTRA_ADDRESS, address)
+            putExtra(RunnerService.EXTRA_TOKEN, token)
+            putExtra(RunnerService.EXTRA_TEMPLEOS_ROOT, templeosRoot)
+            putExtra(RunnerService.EXTRA_DATA_ROOT, dataRoot)
+        }
+        startService(intent)
+    }
+
+    /** Called from Rust: end the runner process, whatever it is doing. */
+    @Suppress("unused")
+    fun stopRunner() {
+        stopService(Intent(this, RunnerService::class.java))
+        // Kill it directly too (same app, same uid) and wait until it is gone,
+        // so a following start gets a new process rather than a dying one.
+        val deadline = System.currentTimeMillis() + 2000
+        while (true) {
+            val pid = runnerPid() ?: return
+            Process.killProcess(pid)
+            if (System.currentTimeMillis() > deadline) return
+            Thread.sleep(10)
+        }
+    }
+
+    private fun runnerPid(): Int? {
+        val manager = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+        val name = "$packageName:runner"
+        return manager.runningAppProcesses?.firstOrNull { it.processName == name }?.pid
+    }
 
     @Suppress("unused")
     fun pickFolder() {

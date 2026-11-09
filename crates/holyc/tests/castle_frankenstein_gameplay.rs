@@ -28,6 +28,10 @@ fn castle_frankenstein_fires_at_a_monster_in_front() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../TempleOS/Demo/Games/CastleFrankenstein.HC");
     if !path.is_file() {
+        assert!(
+            std::env::var_os("SANCTUM_REQUIRE_TEMPLEOS").is_none(),
+            "SANCTUM_REQUIRE_TEMPLEOS is set but the TempleOS tree is absent"
+        );
         eprintln!(
             "skipping Castle Frankenstein gameplay test: {} is absent",
             path.display()

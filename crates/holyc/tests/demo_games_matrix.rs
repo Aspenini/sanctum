@@ -153,6 +153,10 @@ fn compile_game(root: &Path, rel: &str) -> Result<(), String> {
 fn demo_games_compile_matrix_matches_expected() {
     let root = games_root();
     if !root.is_dir() {
+        assert!(
+            std::env::var_os("SANCTUM_REQUIRE_TEMPLEOS").is_none(),
+            "SANCTUM_REQUIRE_TEMPLEOS is set but the TempleOS tree is absent"
+        );
         eprintln!(
             "skipping Demo/Games compile matrix: {} is absent",
             root.display()

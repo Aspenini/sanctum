@@ -41,17 +41,9 @@ impl<'a> Parser<'a> {
             "F64i",
             "Bool",
             "CColorROPU32",
-            "CQue",
-            "CD3",
-            "CD3I32",
-            "CD3I64",
-            "CTask",
-            "CCPU",
-            "CDC",
-            "CMsStateGlbls",
-            "CDirEntry",
-            "CDate",
         ] {
+            // Primitive types only: TempleOS classes come from the
+            // compatibility layer's prelude like any other class.
             types.insert(b.into());
         }
         Self {
@@ -195,7 +187,15 @@ impl<'a> Parser<'a> {
                             | "noreg"
                     ) =>
                 {
+                    // `_extern SYMBOL Type ...` names the native symbol first.
+                    let binds_symbol = s == "_extern" || s == "_import";
                     i += 1;
+                    if binds_symbol
+                        && matches!(self.peek_n(i), TokenKind::Ident(sym) if !self.is_type_name(sym))
+                        && matches!(self.peek_n(i + 1), TokenKind::Ident(ty) if self.is_type_name(ty))
+                    {
+                        i += 1;
+                    }
                 }
                 _ => break,
             }
@@ -239,11 +239,12 @@ impl<'a> Parser<'a> {
             public = true;
         }
         let mut whole_ty = None;
-        if let TokenKind::Ident(s) = self.peek() {
-            if self.is_type_name(s) && (self.ident_is(1, "class") || self.ident_is(1, "union")) {
-                whole_ty = Some(TypeRef::name(s.clone()));
-                self.bump();
-            }
+        if let TokenKind::Ident(s) = self.peek()
+            && self.is_type_name(s)
+            && (self.ident_is(1, "class") || self.ident_is(1, "union"))
+        {
+            whole_ty = Some(TypeRef::name(s.clone()));
+            self.bump();
         }
         let union_ = self.ident_is(0, "union");
         if !(self.ident_is(0, "class") || union_) {
@@ -251,6 +252,8 @@ impl<'a> Parser<'a> {
         }
         self.bump();
         let (name, _) = self.expect_ident()?;
+        // Known before the body so members can point to their own class.
+        self.types.insert(name.clone());
         let mut base = None;
         if self.eat_punct(TokenKind::Colon) {
             let (b, _) = self.expect_ident()?;
@@ -344,6 +347,7 @@ impl<'a> Parser<'a> {
         let mut public = false;
         let mut static_ = false;
         let mut extern_ = false;
+        let mut extern_name = None;
         while let TokenKind::Ident(s) = self.peek() {
             match s.as_str() {
                 "public" => {
@@ -361,8 +365,9 @@ impl<'a> Parser<'a> {
                     if matches!(self.peek(), TokenKind::Ident(_))
                         && !self.is_type_name(self.peek().ident().unwrap_or(""))
                     {
-                        // could be the symbol to bind; consume if next is a type
+                        // `_extern SYMBOL Type Name(...)`: the native symbol to bind.
                         if matches!(self.peek_n(1), TokenKind::Ident(s) if self.is_type_name(s)) {
+                            extern_name = self.peek().ident().map(str::to_string);
                             self.bump();
                         }
                     }
@@ -406,7 +411,7 @@ impl<'a> Parser<'a> {
                 } else {
                     body
                 },
-                extern_name: None,
+                extern_name,
             }));
         }
         Ok(Item::Stmt(
@@ -847,10 +852,7 @@ impl<'a> Parser<'a> {
 
     fn parse_prec(&mut self, min: u8) -> Result<Expr, SyntaxError> {
         let mut lhs = self.parse_unary()?;
-        loop {
-            let Some(op) = BinOp::from_token(self.peek()) else {
-                break;
-            };
+        while let Some(op) = BinOp::from_token(self.peek()) {
             let prec = bin_prec(op);
             if prec < min {
                 break;

@@ -3,7 +3,7 @@
 use std::ffi::CStr;
 use std::mem::{offset_of, size_of};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -297,7 +297,7 @@ pub fn bind_music_global(address: *mut u8, size: usize) {
         return;
     }
     MUSIC_GLOBAL.store(address as usize, Ordering::Release);
-    let state = *music().lock().expect("music state poisoned");
+    let state = *music().lock().unwrap_or_else(PoisonError::into_inner);
     sync_to_bound(&state, true);
 }
 
@@ -326,13 +326,13 @@ impl AudioOutput {
         let error_callback = |error| eprintln!("Sanctum audio stream error: {error}");
         let stream = match sample_format {
             cpal::SampleFormat::F32 => device.build_output_stream(
-                config.clone(),
+                config,
                 move |data: &mut [f32], _| fill_audio(data, channels, sample_rate, &mut phase),
                 error_callback,
                 None,
             ),
             cpal::SampleFormat::I16 => device.build_output_stream(
-                config.clone(),
+                config,
                 move |data: &mut [i16], _| fill_audio(data, channels, sample_rate, &mut phase),
                 error_callback,
                 None,
@@ -383,7 +383,7 @@ fn sleep(duration: Duration) {
 pub fn reset() {
     stop();
     let state = MusicState::default();
-    *music().lock().expect("music state poisoned") = state;
+    *music().lock().unwrap_or_else(PoisonError::into_inner) = state;
     sync_to_bound(&state, false);
 }
 
@@ -437,7 +437,7 @@ pub unsafe extern "C" fn tos_Play(song: *const u8, _words: *const u8) {
     }
     let song = unsafe { CStr::from_ptr(song.cast()) }.to_bytes();
     let events = {
-        let mut state = music().lock().expect("music state poisoned");
+        let mut state = music().lock().unwrap_or_else(PoisonError::into_inner);
         sync_from_bound(&mut state);
         let events = parse_song(song, &mut state);
         sync_to_bound(&state, false);

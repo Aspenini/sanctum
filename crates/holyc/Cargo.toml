@@ -16,9 +16,9 @@ path = "src/lib.rs"
 
 [dependencies]
 holyc-syntax = { path = "../holyc-syntax" }
-holyc-ast = { path = "../holyc-ast" }
 holyc-parse = { path = "../holyc-parse" }
 holyc-sema = { path = "../holyc-sema" }
 holyc-codegen = { path = "../holyc-codegen" }
 templeos-compat = { path = "../templeos-compat" }
 thiserror.workspace = true
+

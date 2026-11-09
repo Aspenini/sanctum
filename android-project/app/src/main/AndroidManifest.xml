@@ -14,11 +14,16 @@
             android:screenOrientation="unspecified">
             <meta-data
                 android:name="android.app.lib_name"
-                android:value="sanctum_core" />
+                android:value="sanctum_android" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Each HolyC program runs here, in its own process. -->
+        <service
+            android:name=".RunnerService"
+            android:exported="false"
+            android:process=":runner" />
     </application>
 </manifest>

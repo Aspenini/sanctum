@@ -1,9 +1,10 @@
-use sanctum_core::runner::{RunnerEvent, RunnerSession};
+use sanctum_core::client::{ChildLauncher, RunnerEvent, RunnerSession};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 fn run_once(executable: &Path, entry: &Path, data: &Path, verify_input: bool) {
-    let mut runner = RunnerSession::spawn_with_executable(executable, entry, None, data).unwrap();
+    let launcher = ChildLauncher::new(executable);
+    let mut runner = RunnerSession::launch(&launcher, entry, None, data).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut received_frame = false;
     let mut received_input_frame = false;

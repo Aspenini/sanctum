@@ -1,38 +1,34 @@
 //! Host display and input boundary for TempleOS programs.
 
+// `tos_*` functions are the HolyC ABI: generated code calls them with raw
+// pointers whose validity is the HolyC program's responsibility, exactly as on
+// TempleOS, and their parameter lists mirror the TempleOS prototypes.
+#![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
+
 mod audio;
 mod fs;
 pub mod input;
 mod registry;
+pub mod session;
 
 pub use registry::GlobalBinding;
+pub use session::HostSession;
 
 #[cfg(not(target_os = "android"))]
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 #[cfg(not(target_os = "android"))]
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
-use tos_abi::{CDC, CMsStateGlbls, MS_STATE_SIZE};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use tos_abi::{CDC, MS_STATE_SIZE};
 
 pub const DEFAULT_WIDTH: u32 = 640;
 pub const DEFAULT_HEIGHT: u32 = 480;
 const HEADLESS_FRAME_LIMIT: usize = 12;
 
 static SCREEN: OnceLock<usize> = OnceLock::new();
-static FRAMES_PRESENTED: AtomicUsize = AtomicUsize::new(0);
-static INTERACTIVE: AtomicBool = AtomicBool::new(false);
-static HOST_MODE: AtomicUsize = AtomicUsize::new(HostMode::Headless as usize);
-static WINMGR_GLOBAL: AtomicUsize = AtomicUsize::new(0);
-static MS_GLOBAL: AtomicUsize = AtomicUsize::new(0);
-static MS_X: AtomicI64 = AtomicI64::new(0);
-static MS_Y: AtomicI64 = AtomicI64::new(0);
-static MS_BUTTONS: AtomicU8 = AtomicU8::new(0);
-static KEYS: OnceLock<Mutex<VecDeque<(i64, i64)>>> = OnceLock::new();
-static FRAME: OnceLock<Mutex<FrameSnapshot>> = OnceLock::new();
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(usize)]
@@ -104,22 +100,23 @@ pub fn jit_symbols() -> Vec<(&'static str, *const u8)> {
     ]
 }
 
+/// Start a run: install `session` for the program's native calls and reset
+/// the remaining process-wide host state.
+pub fn begin_session(session: Arc<HostSession>) {
+    registry::set_persistent(session.interactive());
+    session::install(session);
+    reset();
+}
+
+/// Reset host state that is not part of [`HostSession`].
 pub fn reset() {
     audio::unbind();
     audio::reset();
     registry::reset();
     fs::reset();
     tos_runtime::reset_exceptions();
-    WINMGR_GLOBAL.store(0, Ordering::Release);
-    MS_GLOBAL.store(0, Ordering::Release);
-    MS_X.store(0, Ordering::Release);
-    MS_Y.store(0, Ordering::Release);
-    MS_BUTTONS.store(0, Ordering::Release);
-    FRAMES_PRESENTED.store(0, Ordering::Release);
     #[cfg(not(target_os = "android"))]
     WINDOW.with(|window| *window.borrow_mut() = None);
-    key_queue().lock().expect("key queue poisoned").clear();
-    *frame().lock().expect("frame snapshot poisoned") = FrameSnapshot::default();
     let dc = screen();
     tos_gr::set_default_dc(dc);
     if let Some(dc) = unsafe { dc.as_ref() }
@@ -140,8 +137,7 @@ pub fn shutdown() {
     audio::stop();
     audio::unbind();
     registry::unbind();
-    WINMGR_GLOBAL.store(0, Ordering::Release);
-    MS_GLOBAL.store(0, Ordering::Release);
+    session::current().unbind_globals();
 }
 
 pub fn set_file_roots(project: Option<std::path::PathBuf>, system: Option<std::path::PathBuf>) {
@@ -164,52 +160,38 @@ pub fn bind_globals(bindings: &[GlobalBinding<'_>]) {
     } else {
         audio::unbind();
     }
+    let session = session::current();
     if let Some(binding) = bindings
         .iter()
         .find(|binding| binding.name == "winmgr" && binding.size >= size_of::<i64>())
     {
-        WINMGR_GLOBAL.store(binding.address as usize, Ordering::Release);
+        session.bind_winmgr(binding.address as usize);
     }
     if let Some(binding) = bindings
         .iter()
         .find(|binding| binding.name == "ms" && binding.size >= MS_STATE_SIZE)
     {
-        MS_GLOBAL.store(binding.address as usize, Ordering::Release);
-        write_bound_mouse();
+        session.bind_ms(binding.address as usize);
     }
 }
 
-fn advance_window_update() {
-    let address = WINMGR_GLOBAL.load(Ordering::Acquire);
-    if address != 0 {
-        let updates = address as *mut i64;
-        unsafe {
-            updates.write_unaligned(updates.read_unaligned().wrapping_add(1));
-        }
-    }
-}
-
+/// Run headless or interactive with a fresh session (tests and tools).
 pub fn set_interactive(interactive: bool) {
     set_host_mode(if interactive {
         HostMode::NativeWindow
     } else {
         HostMode::Headless
     });
-    registry::set_persistent(interactive);
 }
 
+/// Install a fresh session in `mode`.
 pub fn set_host_mode(mode: HostMode) {
-    HOST_MODE.store(mode as usize, Ordering::Release);
-    INTERACTIVE.store(mode != HostMode::Headless, Ordering::Release);
     registry::set_persistent(mode != HostMode::Headless);
+    session::install(HostSession::new(mode));
 }
 
 pub fn host_mode() -> HostMode {
-    match HOST_MODE.load(Ordering::Acquire) {
-        1 => HostMode::NativeWindow,
-        2 => HostMode::External,
-        _ => HostMode::Headless,
-    }
+    session::current().mode()
 }
 
 fn screen() -> *mut CDC {
@@ -223,57 +205,33 @@ fn screen() -> *mut CDC {
     }) as *mut CDC
 }
 
-fn key_queue() -> &'static Mutex<VecDeque<(i64, i64)>> {
-    KEYS.get_or_init(|| Mutex::new(VecDeque::new()))
-}
-
-fn frame() -> &'static Mutex<FrameSnapshot> {
-    FRAME.get_or_init(|| Mutex::new(FrameSnapshot::default()))
+/// See [`HostSession::with_frame_after`] (current session).
+pub fn with_frame_after<R>(
+    sequence: u64,
+    timeout: Duration,
+    read: impl FnOnce(&FrameSnapshot) -> R,
+) -> Option<R> {
+    session::current().with_frame_after(sequence, timeout, read)
 }
 
 pub fn frames_presented() -> usize {
-    FRAMES_PRESENTED.load(Ordering::Acquire)
+    session::current().frames_presented()
 }
 
 pub fn frame_snapshot_after(sequence: u64) -> Option<FrameSnapshot> {
-    let snapshot = frame().lock().expect("frame snapshot poisoned");
-    (snapshot.sequence > sequence).then(|| snapshot.clone())
+    session::current().frame_snapshot_after(sequence)
 }
 
 pub fn push_key_event(ch: i64, scan_code: i64) {
-    key_queue()
-        .lock()
-        .expect("key queue poisoned")
-        .push_back((ch, scan_code));
+    session::current().push_key_event(ch, scan_code);
 }
 
 pub fn request_exit() {
-    push_key_event(0x1b, 0);
-    tos_runtime::request_throw(0x1b);
-    tos_runtime::cancel_background_tasks();
+    session::current().request_exit();
 }
 
 pub fn set_mouse(x: i64, y: i64, left: bool, right: bool) {
-    MS_X.store(x, Ordering::Release);
-    MS_Y.store(y, Ordering::Release);
-    MS_BUTTONS.store(u8::from(left) | (u8::from(right) << 1), Ordering::Release);
-    write_bound_mouse();
-}
-
-fn write_bound_mouse() {
-    let address = MS_GLOBAL.load(Ordering::Acquire);
-    if address == 0 {
-        return;
-    }
-    let ms = address as *mut CMsStateGlbls;
-    unsafe {
-        (*ms).pos.x = MS_X.load(Ordering::Acquire);
-        (*ms).pos.y = MS_Y.load(Ordering::Acquire);
-        let buttons = MS_BUTTONS.load(Ordering::Acquire);
-        (*ms).lb = buttons & 1;
-        (*ms).rb = (buttons >> 1) & 1;
-        (*ms).show = 1;
-    }
+    session::current().set_mouse(x, y, left, right);
 }
 
 pub fn set_muted(muted: bool) {
@@ -282,12 +240,7 @@ pub fn set_muted(muted: bool) {
 
 /// Copy the last indexed framebuffer through the standard TempleOS palette.
 pub fn framebuffer_rgb() -> Vec<u8> {
-    let snapshot = frame().lock().expect("frame snapshot poisoned");
-    let mut rgb = Vec::with_capacity(snapshot.indexed.len() * 3);
-    for &pixel in &snapshot.indexed {
-        rgb.extend_from_slice(&tos_gr::palette_rgb(pixel));
-    }
-    rgb
+    session::current().framebuffer_rgb()
 }
 
 #[cfg(not(target_os = "android"))]
@@ -416,15 +369,12 @@ fn native_key_event(key: Key, shift: bool, ctrl: bool, alt: bool) -> Option<(i64
 #[cfg(not(target_os = "android"))]
 fn push_native_key(key: Key, shift: bool, ctrl: bool, alt: bool) {
     if let Some(key) = native_key_event(key, shift, ctrl, alt) {
-        key_queue()
-            .lock()
-            .expect("key queue poisoned")
-            .push_back(key);
+        session::current().push_key_event(key.0, key.1);
     }
 }
 
 #[cfg(not(target_os = "android"))]
-fn present_window(snapshot: &FrameSnapshot) {
+fn present_window(indexed: &[u8]) {
     WINDOW.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
@@ -442,17 +392,14 @@ fn present_window(snapshot: &FrameSnapshot) {
                 }
                 Err(error) => {
                     eprintln!("unable to create Sanctum window: {error}");
-                    key_queue()
-                        .lock()
-                        .expect("key queue poisoned")
-                        .push_back((0x1b, 0));
+                    session::current().push_key_event(0x1b, 0);
                     return;
                 }
             }
         }
 
         let host = slot.as_mut().expect("window was initialized");
-        for (dst, &color) in host.pixels.iter_mut().zip(&snapshot.indexed) {
+        for (dst, &color) in host.pixels.iter_mut().zip(indexed) {
             let [r, g, b] = tos_gr::palette_rgb(color);
             *dst = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
         }
@@ -462,17 +409,11 @@ fn present_window(snapshot: &FrameSnapshot) {
             DEFAULT_HEIGHT as usize,
         ) {
             eprintln!("unable to update Sanctum window: {error}");
-            key_queue()
-                .lock()
-                .expect("key queue poisoned")
-                .push_back((0x1b, 0));
+            session::current().push_key_event(0x1b, 0);
             return;
         }
         if !host.window.is_open() {
-            key_queue()
-                .lock()
-                .expect("key queue poisoned")
-                .push_back((0x1b, 0));
+            session::current().push_key_event(0x1b, 0);
         }
         let shift =
             host.window.is_key_down(Key::LeftShift) || host.window.is_key_down(Key::RightShift);
@@ -497,37 +438,34 @@ fn present_window(snapshot: &FrameSnapshot) {
 pub extern "C" fn tos_Refresh() {
     tos_runtime::background_checkpoint();
     let _ = tos_runtime::tos_HasExcept();
-    advance_window_update();
+    let session = session::current();
+    session.pace_refresh();
+    session.advance_window_update();
     let task = tos_runtime::tos_Fs();
     let dc = screen();
     if let Some(draw) = unsafe { task.as_ref() }.and_then(|task| task.draw_it) {
         draw(task, dc);
     }
-    let sequence = FRAMES_PRESENTED.fetch_add(1, Ordering::AcqRel) as u64 + 1;
-    if let Some(dc) = unsafe { dc.as_ref() }
-        && !dc.body.is_null()
-    {
-        let indexed = unsafe {
-            slice::from_raw_parts(
-                dc.body,
-                (dc.width as usize).saturating_mul(dc.height as usize),
-            )
-        }
-        .to_vec();
-        let snapshot = FrameSnapshot {
-            sequence,
-            width: dc.width.max(0) as u32,
-            height: dc.height.max(0) as u32,
-            indexed,
-            menu: tos_runtime::current_menu_source(),
-        };
-        *frame().lock().expect("frame snapshot poisoned") = snapshot.clone();
-        if host_mode() == HostMode::NativeWindow {
-            #[cfg(not(target_os = "android"))]
-            present_window(&snapshot);
-        }
-    } else if host_mode() == HostMode::NativeWindow {
-        std::thread::sleep(std::time::Duration::from_millis(16));
+    let sequence = session.next_frame_sequence();
+    let Some(dc) = (unsafe { dc.as_ref() }).filter(|dc| !dc.body.is_null()) else {
+        return;
+    };
+    let indexed = unsafe {
+        slice::from_raw_parts(
+            dc.body,
+            (dc.width.max(0) as usize).saturating_mul(dc.height.max(0) as usize),
+        )
+    };
+    session.publish_frame(
+        sequence,
+        dc.width.max(0) as u32,
+        dc.height.max(0) as u32,
+        indexed,
+        tos_runtime::current_menu_source(),
+    );
+    if session.mode() == HostMode::NativeWindow {
+        #[cfg(not(target_os = "android"))]
+        present_window(indexed);
     }
 }
 
@@ -538,8 +476,9 @@ pub extern "C" fn tos_Refresh() {
 ///
 /// Non-null output pointers must be valid and writable for one `i64`.
 pub unsafe extern "C" fn tos_ScanKey(ch: *mut i64, scan_code: *mut i64, _echo: i64) -> i64 {
-    if INTERACTIVE.load(Ordering::Acquire) {
-        let key = key_queue().lock().expect("key queue poisoned").pop_front();
+    let session = session::current();
+    if session.interactive() {
+        let key = session.pop_key_event();
         let Some((key_ch, key_scan)) = key else {
             return 0;
         };
@@ -557,7 +496,7 @@ pub unsafe extern "C" fn tos_ScanKey(ch: *mut i64, scan_code: *mut i64, _echo: i
     // Give progressive renderers enough updates to publish actual geometry
     // before the headless host sends Escape. Interactive hosts use their key
     // queue and have no frame limit.
-    if frames_presented() < HEADLESS_FRAME_LIMIT {
+    if session.frames_presented() < HEADLESS_FRAME_LIMIT {
         return 0;
     }
     if !ch.is_null() {
@@ -587,7 +526,9 @@ pub unsafe extern "C" fn tos_GetKey(scan_code: *mut i64, echo: i64, _raw_cursor:
             return ch;
         }
         tos_Refresh();
-        std::thread::sleep(std::time::Duration::from_millis(8));
+        if host_mode() == HostMode::Headless {
+            std::thread::sleep(Duration::from_millis(8));
+        }
     }
 }
 
@@ -606,11 +547,11 @@ mod tests {
     #[cfg(not(target_os = "android"))]
     #[test]
     fn shares_window_keys_with_the_game_thread() {
-        key_queue().lock().unwrap().clear();
+        // A fresh interactive session; the window thread feeds the same one.
+        set_interactive(true);
         std::thread::spawn(|| push_native_key(Key::Up, false, false, false))
             .join()
             .unwrap();
-        set_interactive(true);
         let (mut ch, mut scan) = (-1, -1);
         unsafe { assert_eq!(tos_ScanKey(&mut ch, &mut scan, 0), 1) };
         assert_eq!((ch, scan), (0, 0x48));
@@ -641,29 +582,22 @@ mod tests {
     #[test]
     fn refresh_counter_updates_the_bound_winmgr_global() {
         let mut updates = 41_i64;
-        bind_globals(&[GlobalBinding {
-            name: "winmgr",
-            address: (&mut updates as *mut i64).cast(),
-            size: size_of::<i64>(),
-        }]);
-        advance_window_update();
+        let session = HostSession::new(HostMode::Headless);
+        session.bind_winmgr((&mut updates as *mut i64) as usize);
+        session.advance_window_update();
         assert_eq!(updates, 42);
-        WINMGR_GLOBAL.store(0, Ordering::Release);
-        MS_GLOBAL.store(0, Ordering::Release);
+        session.unbind_globals();
     }
 
     #[test]
     fn mouse_writes_through_the_bound_global() {
-        let mut ms = unsafe { std::mem::zeroed::<CMsStateGlbls>() };
-        bind_globals(&[GlobalBinding {
-            name: "ms",
-            address: (&mut ms as *mut CMsStateGlbls).cast(),
-            size: MS_STATE_SIZE,
-        }]);
-        set_mouse(150, 250, true, false);
+        let mut ms = unsafe { std::mem::zeroed::<tos_abi::CMsStateGlbls>() };
+        let session = HostSession::new(HostMode::External);
+        session.bind_ms((&mut ms as *mut tos_abi::CMsStateGlbls) as usize);
+        session.set_mouse(150, 250, true, false);
         assert_eq!((ms.pos.x, ms.pos.y, ms.lb, ms.rb), (150, 250, 1, 0));
-        set_mouse(10, 20, false, true);
+        session.set_mouse(10, 20, false, true);
         assert_eq!((ms.pos.x, ms.pos.y, ms.lb, ms.rb), (10, 20, 0, 1));
-        MS_GLOBAL.store(0, Ordering::Release);
+        session.unbind_globals();
     }
 }

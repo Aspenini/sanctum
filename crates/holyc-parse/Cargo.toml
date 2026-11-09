@@ -8,4 +8,3 @@ description = "HolyC recursive-descent parser"
 [dependencies]
 holyc-syntax = { path = "../holyc-syntax" }
 holyc-ast = { path = "../holyc-ast" }
-thiserror.workspace = true

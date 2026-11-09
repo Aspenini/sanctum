@@ -680,7 +680,7 @@ mod tests {
         reset();
         unsafe {
             let mut size = 0_i64;
-            let bytes = tos_FileRead(b"note.TXT\0".as_ptr(), &mut size, std::ptr::null_mut());
+            let bytes = tos_FileRead(c"note.TXT".as_ptr().cast(), &mut size, std::ptr::null_mut());
             assert!(!bytes.is_null());
             assert_eq!(size, 10);
             assert_eq!(CStr::from_ptr(bytes.cast()).to_bytes(), b"hello file");
@@ -688,32 +688,32 @@ mod tests {
 
             assert_eq!(
                 tos_FileRead(
-                    b"../note.TXT\0".as_ptr(),
+                    c"../note.TXT".as_ptr().cast(),
                     std::ptr::null_mut(),
                     std::ptr::null_mut()
                 ),
                 std::ptr::null_mut()
             );
-            assert_eq!(tos_Cd(b"sub\0".as_ptr(), 0), 1);
+            assert_eq!(tos_Cd(c"sub".as_ptr().cast(), 0), 1);
             let inner = tos_FileRead(
-                b"inner.HC\0".as_ptr(),
+                c"inner.HC".as_ptr().cast(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
             );
             assert!(!inner.is_null());
             tos_runtime::tos_Free(inner);
-            assert_eq!(tos_Cd(b"..\0".as_ptr(), 0), 1);
-            assert_eq!(tos_IsDir(b"sub\0".as_ptr()), 1);
+            assert_eq!(tos_Cd(c"..".as_ptr().cast(), 0), 1);
+            assert_eq!(tos_IsDir(c"sub".as_ptr().cast()), 1);
 
             let mut entry = std::mem::zeroed::<CDirEntry>();
-            assert_eq!(tos_FileFind(b"note.TXT\0".as_ptr(), &mut entry, 0), 1);
+            assert_eq!(tos_FileFind(c"note.TXT".as_ptr().cast(), &mut entry, 0), 1);
             assert_eq!(
                 CStr::from_ptr(entry.name.as_ptr().cast()).to_string_lossy(),
                 "note.TXT"
             );
             tos_runtime::tos_Free(entry.full_name);
 
-            let list = tos_FilesFind(b"*.TXT\0".as_ptr(), FUF_JUST_FILES);
+            let list = tos_FilesFind(c"*.TXT".as_ptr().cast(), FUF_JUST_FILES);
             assert!(!list.is_null());
             assert_eq!(
                 CStr::from_ptr((*list).name.as_ptr().cast()).to_string_lossy(),

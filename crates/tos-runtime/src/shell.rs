@@ -19,7 +19,11 @@ struct Menu {
 }
 
 thread_local! {
+    // Boxed on purpose: their addresses are handed to HolyC and must stay put
+    // while the vectors grow.
+    #[allow(clippy::vec_box)]
     static SETTINGS: RefCell<Vec<Box<TaskSettings>>> = const { RefCell::new(Vec::new()) };
+    #[allow(clippy::vec_box)]
     static MENUS: RefCell<Vec<Box<Menu>>> = const { RefCell::new(Vec::new()) };
     static AUTOCOMPLETE: Cell<bool> = const { Cell::new(false) };
     static BORDER: Cell<bool> = const { Cell::new(true) };
@@ -161,7 +165,7 @@ mod tests {
     fn settings_restore_reduced_task_and_shell_state() {
         reset();
         let task = super::super::task::fs();
-        let old_song = 1usize as *mut CTask;
+        let old_song = std::ptr::dangling_mut::<CTask>();
         unsafe { (*task).song_task = old_song };
         let saved = unsafe { tos_SettingsPush(task, 0) };
         assert!(!saved.is_null());

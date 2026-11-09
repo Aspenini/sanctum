@@ -1,6 +1,19 @@
 use std::io::{self, Read, Write};
 
 pub const VERSION: u16 = 1;
+
+/// Command-line flag that switches the desktop executable into runner mode.
+pub const RUNNER_FLAG: &str = "--runner";
+/// Environment variables a desktop parent uses to configure its runner child.
+pub const ENV_ADDRESS: &str = "SANCTUM_RUNNER_ADDR";
+pub const ENV_TOKEN: &str = "SANCTUM_RUNNER_TOKEN";
+pub const ENV_DATA_DIR: &str = "SANCTUM_DATA_DIR";
+pub const ENV_TEMPLEOS_ROOT: &str = "SANCTUM_TEMPLEOS_ROOT";
+
+/// Payload of the HELLO message that authenticates a runner.
+pub fn hello_payload(token: &str) -> Vec<u8> {
+    format!("{VERSION}:{token}").into_bytes()
+}
 pub const MAX_PAYLOAD: usize = 2 * 1024 * 1024;
 
 pub const HELLO: u8 = 1;
